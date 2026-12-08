@@ -415,15 +415,76 @@ Keep **Allow Remote Requests** off on IP → DNS, so the router is not an open D
 | Default discovery setting | ![](screenshots/07-discovery-02-default-setting.png) |
 | Set to `!dynamic` | ![](screenshots/07-discovery-03-not-dynamic.png) |
 
-### Step 8 — Address lists
+### Step 8 — Address Lists
 
-**Why:** firewall and BGP rules use list names. Lists must exist **before** the rules that use them (see 2.7).
+#### 8.1 What is an address list?
 
-| List | Addresses | Used by |
-|---|---|---|
-| `Rakibul_Lab_BGP_Network` | 203.0.113.0/30 | BGP output (what we announce) |
-| `allowed_to_router` | 192.0.2.0/24, 198.51.100.0/25, 198.51.100.128/25, 192.168.0.0/16, 172.16.0.0/12, 10.0.0.0/8 | Input accept |
-| `Remote_Management` | same 6 ranges | Management port protection |
+An **address list** is a **named group of IP addresses or subnets** stored in the router (`/ip firewall address-list`).
+It does **not** allow or block anything by itself. It is only a **reference object**: other features (firewall filter, NAT, mangle, BGP) point to it by name.
+
+Think of it like a **variable** in programming:
+
+```
+Remote_Management = [192.0.2.0/24, 198.51.100.0/25, ...]
+```
+
+A firewall rule can then say: `src-address-list=Remote_Management` → *"if the packet's source IP is inside this group"*.
+
+#### 8.2 Why use address lists instead of typing IPs in every rule?
+
+| Without address list | With address list |
+|---|---|
+| The same IPs are typed in many rules | IPs are kept in **one place** |
+| Adding one new admin IP = editing many rules | Adding one new admin IP = **one new list entry** |
+| Easy to make a mistake in one rule | Rules never change, only the list does |
+| Hard to read | Rules read like sentences (`!Remote_Management` = "not a management IP") |
+
+#### 8.3 Static vs dynamic entries
+
+- **Static entry:** added by the admin (this step). Stays until removed.
+- **Dynamic entry:** added **automatically** by a firewall rule (`action=add-src-to-address-list`) with a **timeout**. When the timeout ends, the entry is deleted. Step 9 uses this for `blacklist`, `stage1`–`stage10`, `port scanners`, `ddos-attackers` and `ddos-targets`. You do **not** create those lists by hand; the firewall creates them.
+
+#### 8.4 Key terms
+
+| Term | Meaning |
+|---|---|
+| **Subnet / prefix** | A block of IP addresses, written as `network/length`. Example: `192.0.2.0/24` = 192.0.2.0 to 192.0.2.255 (256 addresses). |
+| **CIDR** | Classless Inter-Domain Routing. The `/24`, `/30` notation. The number = how many bits are the **network** part. Bigger number = smaller block. |
+| **/30** | 4 addresses, 2 usable. Used for point-to-point links and our public block. |
+| **RFC 1918** | The private IPv4 ranges: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`. Not routed on the internet. |
+| **RFC 5737** | IP ranges reserved for **documentation**: `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`. Used here instead of real ISP IPs. |
+
+#### 8.5 The three lists in this lab
+
+**1. `Rakibul_Lab_BGP_Network`**
+
+| Address | Used by |
+|---|---|
+| `203.0.113.0/30` | BGP `output.network` (Step 10) |
+
+This is **our public prefix**. BGP reads this list to know **which network to advertise** to the upstream. If we get a new public block later, we add it here and BGP starts advertising it. No BGP change is needed.
+
+**2. `allowed_to_router`**
+
+| Address | What it represents |
+|---|---|
+| `192.0.2.0/24` | Upstream ISP management range #1 (doc value) |
+| `198.51.100.0/25` | Upstream ISP management range #2 (doc value) |
+| `198.51.100.128/25` | Upstream ISP management range #3 (doc value) |
+| `192.168.0.0/16` | RFC 1918 private |
+| `172.16.0.0/12` | RFC 1918 private |
+| `10.0.0.0/8` | RFC 1918 private (also covers the P2P links) |
+
+Used by the firewall rule **`ACL_Allowed`**: traffic **to the router** from these sources is accepted (near the end of the input chain).
+
+**3. `Remote_Management`**
+
+Same 6 ranges as `allowed_to_router`.
+Used by the rule **`Drop non-mgmt`**: any source **not** in this list that tries a management port (Winbox, WebFig, SSH, Telnet, FTP) is **dropped**.
+
+> **Why two lists with the same IPs?** They have **different jobs**. `allowed_to_router` = general access to the router. `Remote_Management` = who may open management ports. Today they are the same, but later you can make `Remote_Management` smaller (only the NOC IPs) without touching the other one. This is the **principle of least privilege**.
+
+#### 8.6 Commands
 
 ```
 /ip firewall address-list
@@ -442,29 +503,330 @@ add list=Remote_Management address=172.16.0.0/12
 add list=Remote_Management address=10.0.0.0/8
 ```
 
-| | |
-|---|---|
-| CLI paste (one line was cut during paste) | ![](screenshots/08-address-list-01-cli-paste.png) |
-| Verified with `print`: all 6 entries correct | ![](screenshots/08-address-list-02-verify-remote-management.png) |
+- `/ip firewall address-list` → move into the address-list menu, so each next line is short.
+- `add list=<name> address=<prefix>` → add one entry. If the list name does not exist yet, it is created.
+- If you add the **same entry twice**, RouterOS does not create a duplicate.
+
+#### 8.7 Order matters
+
+Create lists **before** the rules that use them. A firewall rule that points to a list that does not exist yet will be added, but it will **not match anything**, so the protection silently does not work.
+
+#### 8.8 Verify
+
+```
+/ip firewall address-list print
+/ip firewall address-list print where list=Remote_Management
+```
+Expected: **13 static entries** in total, 6 in `Remote_Management`.
+
+**CLI paste.** One line was cut during a long paste, so it had to be checked:
+
+![](screenshots/08-address-list-01-cli-paste.png)
+
+**Verified with `print`.** All 6 `Remote_Management` entries are correct:
+
+![](screenshots/08-address-list-02-verify-remote-management.png)
+
+---
 
 ### Step 9 — Firewall
 
-> ⚠️ **Turn on Safe Mode first** (Winbox Safe Mode button or `Ctrl+X` in terminal). If a rule locks you out, the router undoes the changes by itself.
+> ⚠️ **Turn on Safe Mode first** (Winbox **Safe Mode** button, or `Ctrl+X` in the terminal).
+> Safe Mode keeps your changes **temporary** until you turn it off. If the Winbox/SSH connection drops (for example a wrong rule blocks you), the router **automatically rolls back** the changes made in Safe Mode.
 
-Rules are explained in section **2.8**. Full commands are in [`configs/bgp-dual-uplink-lab.rsc`](configs/bgp-dual-uplink-lab.rsc). Management port list used: `21,22,23,80,443,8291,8292`.
+#### 9.1 How the MikroTik firewall works
 
-| | |
+The firewall (`/ip firewall filter`) checks packets against a list of **rules**.
+
+**Chains** — where the packet is going:
+
+| Chain | Traffic | Example |
+|---|---|---|
+| `input` | **To the router itself** | Winbox login, ping to 192.168.10.1, BGP from the ISP, DNS query to the router |
+| `forward` | **Through the router** | A LAN PC opening google.com |
+| `output` | **From the router itself** | The router sending NTP or BGP packets |
+
+This lab protects `input` (the router) and `forward` (the network behind it).
+
+**Rule order — first match wins.**
+Rules are checked **from top to bottom**. When a packet matches a rule with a final action (`accept`, `drop`, `tarpit`), checking **stops**. So:
+- Specific rules go **at the top**.
+- The **final drop** goes **at the very bottom**.
+- `add` always puts a new rule at the **bottom**, so we add rules in the correct order.
+
+**Connection tracking (conntrack) states:**
+
+| State | Meaning |
 |---|---|
-| Part A — input base rules | ![](screenshots/09-firewall-01-part-a-input-base.png) |
-| Part A2 — brute-force staging | ![](screenshots/09-firewall-02-part-a2-bruteforce.png) |
-| Part B — scan detection, allow lists, final drop | ![](screenshots/09-firewall-03-part-b-scan-detect-final-drop.png) |
-| Part C — forward DDoS and SYN-flood | ![](screenshots/09-firewall-04-part-c-forward-ddos-syn.png) |
+| `new` | First packet of a new connection (TCP SYN) |
+| `established` | Packet belongs to a connection that was already allowed |
+| `related` | New connection linked to an existing one (ICMP error, FTP data) |
+| `untracked` | Packet marked to skip connection tracking (in the raw table) |
+| `invalid` | Packet that does not belong to any known connection or is malformed |
+
+**Actions used in this lab:**
+
+| Action | What it does |
+|---|---|
+| `accept` | Allow the packet. Stop checking. |
+| `drop` | Silently discard the packet. Sender gets no reply. Stop checking. |
+| `add-src-to-address-list` | Put the **source IP** into a list for a **timeout**. Checking **continues** to the next rule. |
+| `add-dst-to-address-list` | Same, but for the **destination IP**. |
+| `tarpit` | Answer TCP with a tiny window and hold the connection, so the attacker's sockets are stuck and wasted. |
+| `jump` | Go to a **custom chain**. |
+| `return` | Leave the custom chain and go back to the rule after the `jump`. |
+
+**Matchers used in this lab:**
+
+| Matcher | Meaning |
+|---|---|
+| `protocol=tcp/udp/icmp` | Layer 4 protocol |
+| `dst-port=` | Destination port (service) |
+| `src-address=` | Source IP |
+| `src-address-list=` | Source IP is in this address list |
+| `in-interface=` | Interface the packet came in on |
+| `!` | **NOT**. Example: `src-address-list=!Remote_Management` = source is **not** in the list |
+
+**Management ports** used in many rules: `21,22,23,80,443,8291,8292`
+
+| Port | Service |
+|---|---|
+| 21 | FTP |
+| 22 | SSH |
+| 23 | Telnet |
+| 80 | HTTP (default WebFig) |
+| 443 | HTTPS |
+| 8291 | Winbox |
+| 8292 | WebFig (moved in Step 7) |
+
+**Design idea: default deny.** First allow what is needed, then block known-bad traffic, and finally **drop everything else**. Anything not explicitly allowed is blocked.
+
+#### 9.2 Part A — Input chain: base rules (9 rules)
+
+```
+/ip firewall filter
+add chain=input action=accept connection-state=established,related,untracked comment="Accept established"
+add chain=input action=drop connection-state=invalid comment="Drop invalid"
+add chain=input action=accept protocol=tcp dst-port=179 src-address=10.10.10.1 comment=BGP-PRI
+add chain=input action=accept protocol=tcp dst-port=179 src-address=10.10.20.1 comment=BGP-SEC
+add chain=input action=accept protocol=icmp comment=ICMP
+add chain=input action=drop src-address-list="port scanners" comment="Drop port scanners"
+add chain=input action=drop protocol=udp dst-port=53 in-interface=ether1 comment="Drop DNS from uplink"
+add chain=input action=drop protocol=tcp dst-port=21,22,23,80,443,8291,8292 src-address-list=!Remote_Management comment="Drop non-mgmt"
+add chain=input action=drop protocol=tcp dst-port=21,22,23,80,443,8291,8292 src-address=!192.0.2.10 src-address-list=blacklist comment="Drop blacklist"
+```
+
+| # | Comment | What it does | Why |
+|---|---|---|---|
+| 1 | Accept established | Accept packets of connections that are already allowed | **Stateful firewall.** Replies are allowed without checking every rule again, which is fast and saves CPU. Must be **first**. |
+| 2 | Drop invalid | Drop packets with state `invalid` | Malformed or out-of-state packets are often spoofing, scans or broken sessions. |
+| 3 | BGP-PRI | Accept **TCP 179** only from `10.10.10.1` | BGP runs on TCP 179. Only the **Primary peer** may open a BGP session. Anyone else is blocked by the final drop. |
+| 4 | BGP-SEC | Accept **TCP 179** only from `10.10.20.1` | Same, for the **Secondary peer**. |
+| 5 | ICMP | Accept all ICMP | Ping and traceroute for troubleshooting; ICMP errors (for example "fragmentation needed") for **Path MTU Discovery**. |
+| 6 | Drop port scanners | Drop sources in `port scanners` | IPs caught scanning by Part B are blocked for **2 weeks**. This rule is **early** so known scanners are dropped before anything else. |
+| 7 | Drop DNS from uplink | Drop **UDP 53** coming in on `ether1` | Stops the router from being an **open DNS resolver**. Open resolvers are abused in **DNS amplification DDoS** attacks. |
+| 8 | Drop non-mgmt | Drop management ports from sources **not** in `Remote_Management` | Only trusted ranges may even **try** to log in. Internet scanners never reach the login prompt. |
+| 9 | Drop blacklist | Drop management ports from sources in `blacklist` (except `192.0.2.10`) | Blocks IPs caught by the brute-force guard (Part A2) for **1 day**. |
+
+![](screenshots/09-firewall-01-part-a-input-base.png)
+
+#### 9.3 Part A2 — Brute-force protection (11 rules)
+
+**Brute force** = trying many passwords very fast to guess a login.
+These rules count **new TCP connections** to management ports per source IP, using address lists as **counters** with a **1-minute timeout**.
+
+```
+/ip firewall filter
+add chain=input action=add-src-to-address-list address-list=blacklist address-list-timeout=1d connection-state=new protocol=tcp dst-port=21,22,23,80,443,8291,8292 src-address=!192.0.2.10 src-address-list=stage10
+add chain=input action=add-src-to-address-list address-list=stage10 address-list-timeout=1m connection-state=new protocol=tcp dst-port=21,22,23,80,443,8291,8292 src-address-list=stage9
+add chain=input action=add-src-to-address-list address-list=stage9 address-list-timeout=1m connection-state=new protocol=tcp dst-port=21,22,23,80,443,8291,8292 src-address-list=stage8
+add chain=input action=add-src-to-address-list address-list=stage8 address-list-timeout=1m connection-state=new protocol=tcp dst-port=21,22,23,80,443,8291,8292 src-address-list=stage7
+add chain=input action=add-src-to-address-list address-list=stage7 address-list-timeout=1m connection-state=new protocol=tcp dst-port=21,22,23,80,443,8291,8292 src-address-list=stage6
+add chain=input action=add-src-to-address-list address-list=stage6 address-list-timeout=1m connection-state=new protocol=tcp dst-port=21,22,23,80,443,8291,8292 src-address-list=stage5
+add chain=input action=add-src-to-address-list address-list=stage5 address-list-timeout=1m connection-state=new protocol=tcp dst-port=21,22,23,80,443,8291,8292 src-address-list=stage4
+add chain=input action=add-src-to-address-list address-list=stage4 address-list-timeout=1m connection-state=new protocol=tcp dst-port=21,22,23,80,443,8291,8292 src-address-list=stage3
+add chain=input action=add-src-to-address-list address-list=stage3 address-list-timeout=1m connection-state=new protocol=tcp dst-port=21,22,23,80,443,8291,8292 src-address-list=stage2
+add chain=input action=add-src-to-address-list address-list=stage2 address-list-timeout=1m connection-state=new protocol=tcp dst-port=21,22,23,80,443,8291,8292 src-address-list=stage1
+add chain=input action=add-src-to-address-list address-list=stage1 address-list-timeout=1m connection-state=new protocol=tcp dst-port=21,22,23,80,443,8291,8292
+```
+
+**How it works, attempt by attempt:**
+
+| Attempt | Source IP is in | Rule that matches | Result |
+|---|---|---|---|
+| 1st | (nothing) | last rule | added to `stage1` |
+| 2nd | `stage1` | `stage2` rule | added to `stage2` |
+| 3rd | `stage2` | `stage3` rule | added to `stage3` |
+| … | … | … | … |
+| 10th | `stage9` | `stage10` rule | added to `stage10` |
+| 11th | `stage10` | first rule | added to **`blacklist` for 1 day** |
+| 12th+ | `blacklist` | Part A rule 9 | **dropped** |
+
+**Why are the rules written in reverse order (stage10 first)?**
+`add-src-to-address-list` does **not stop** rule checking. If `stage1` was at the top, one packet would be added to `stage1`, then immediately match the `stage2` rule, then `stage3`… and reach `blacklist` with **one single packet**. Writing them **from highest to lowest** means each packet climbs **only one step**.
+
+**Why the 1-minute timeout?**
+Each stage expires after 1 minute. A normal admin who opens Winbox a few times is never blacklisted. Only fast, repeated attempts climb all 10 stages before they expire.
+
+**Why is `192.0.2.10` excluded (`src-address=!192.0.2.10`)?**
+It is the **admin/NOC jump host**. It must never be locked out, even if it reconnects many times (for example a monitoring tool).
+
+![](screenshots/09-firewall-02-part-a2-bruteforce.png)
+
+#### 9.4 Part B — Port-scan detection, DoS tarpit, allow lists, final drop (11 rules)
+
+**Port scanning** = an attacker probes many ports to find open services (tools like **Nmap**).
+
+```
+/ip firewall filter
+add chain=input action=add-src-to-address-list address-list="port scanners" address-list-timeout=2w protocol=tcp psd=21,3s,3,1 comment="Port scanners to list"
+add chain=input action=add-src-to-address-list address-list="port scanners" address-list-timeout=2w protocol=tcp tcp-flags=fin,!syn,!rst,!psh,!ack,!urg comment="NMAP FIN Stealth scan"
+add chain=input action=add-src-to-address-list address-list="port scanners" address-list-timeout=2w protocol=tcp tcp-flags=fin,syn comment="SYN/FIN scan"
+add chain=input action=add-src-to-address-list address-list="port scanners" address-list-timeout=2w protocol=tcp tcp-flags=syn,rst comment="SYN/RST scan"
+add chain=input action=add-src-to-address-list address-list="port scanners" address-list-timeout=2w protocol=tcp tcp-flags=fin,psh,urg,!syn,!rst,!ack comment="FIN/PSH/URG scan"
+add chain=input action=add-src-to-address-list address-list="port scanners" address-list-timeout=2w protocol=tcp tcp-flags=fin,syn,rst,psh,ack,urg comment="ALL/ALL scan"
+add chain=input action=add-src-to-address-list address-list="port scanners" address-list-timeout=2w protocol=tcp tcp-flags=!fin,!syn,!rst,!psh,!ack,!urg comment="NMAP NULL scan"
+add chain=input action=tarpit protocol=tcp connection-limit=3,32 src-address-list=ddos-attackers comment="DoS tarpit"
+add chain=input action=accept src-address-list=allowed_to_router comment=ACL_Allowed
+add chain=input action=accept in-interface=LAN-Bridge comment=LAN
+add chain=input action=drop comment="final drop"
+```
+
+**TCP flags (quick refresher):**
+`SYN` = start a connection · `ACK` = acknowledge · `FIN` = finish · `RST` = reset/abort · `PSH` = push data now · `URG` = urgent data.
+Normal TCP never uses some combinations, for example `SYN+FIN` (start and finish at once) or **no flags at all**. Scanners send these on purpose to bypass simple firewalls and fingerprint the OS.
+
+| Comment | Detects | How |
+|---|---|---|
+| Port scanners to list | **Generic port scan** | `psd=21,3s,3,1` = **Port Scan Detection**. Weight threshold 21 within 3 seconds. Each packet to a **high port** (≥1024) weighs 1, to a **low port** weighs 3. Hitting 7 low ports or 21 high ports in 3s = scanner. |
+| NMAP FIN Stealth scan | `nmap -sF` | Only `FIN` set, no `SYN/ACK`. Closed ports answer RST, open ports stay silent. |
+| SYN/FIN scan | Illegal flags | `SYN` + `FIN` together never happens in real traffic. |
+| SYN/RST scan | Illegal flags | `SYN` + `RST` together never happens in real traffic. |
+| FIN/PSH/URG scan | `nmap -sX` (**Xmas scan**) | FIN, PSH and URG "lit up like a Christmas tree". |
+| ALL/ALL scan | All flags set | Never valid. |
+| NMAP NULL scan | `nmap -sN` | **No flags** at all. Never valid. |
+
+All of these add the source IP to `port scanners` for **2 weeks**. Part A rule 6 then drops them.
+
+| Comment | What it does | Why |
+|---|---|---|
+| DoS tarpit | For sources in `ddos-attackers` with more than **3 TCP connections** (counted per /32), use `tarpit` | `connection-limit=3,32` = limit 3, address mask /32 (per single IP). `tarpit` keeps the attacker's connections hanging, so the **attacker** wastes resources instead of the router. |
+| ACL_Allowed | Accept sources in `allowed_to_router` | Trusted ranges (ISP NOC, private) may reach the router. |
+| LAN | Accept everything coming in on `LAN-Bridge` | LAN users need the router for **DHCP, DNS, gateway ping, Winbox**. |
+| **final drop** | **Drop everything else** | **Default deny.** This must be the **last** rule in the input chain. |
+
+![](screenshots/09-firewall-03-part-b-scan-detect-final-drop.png)
+
+#### 9.5 Part C — Forward chain: DDoS and SYN-flood protection (8 rules)
+
+These rules protect the **network behind the router** and the router's **connection table**.
+
+```
+/ip firewall filter
+add chain=forward action=jump jump-target=detect-ddos connection-state=new comment="DDoS detect"
+add chain=detect-ddos action=return dst-limit=32,32,src-and-dst-addresses/10s
+add chain=detect-ddos action=add-dst-to-address-list address-list=ddos-targets address-list-timeout=10m
+add chain=detect-ddos action=add-src-to-address-list address-list=ddos-attackers address-list-timeout=10m
+add chain=forward action=drop connection-state=new dst-address-list=ddos-targets src-address-list=ddos-attackers
+add chain=forward action=jump jump-target=SYN-Protect connection-state=new protocol=tcp tcp-flags=syn comment="SYN Flood protect"
+add chain=SYN-Protect action=accept connection-state=new protocol=tcp tcp-flags=syn limit=400,5
+add chain=SYN-Protect action=drop connection-state=new protocol=tcp tcp-flags=syn
+```
+
+**DDoS detection (rules 1–5):**
+
+1. Every **new** forwarded connection **jumps** to the custom chain `detect-ddos`.
+2. `dst-limit=32,32,src-and-dst-addresses/10s` → a **rate limiter** (token bucket) kept **per source + destination pair**:
+   - rate **32 new connections per second**, burst **32**, counters expire after **10 s** of inactivity.
+   - **Under the limit** → `return` to the forward chain = **normal traffic**, nothing happens.
+3. **Over the limit** → the rule does not match, so the packet falls to the next rules:
+   - destination IP → `ddos-targets` (10 min)
+   - source IP → `ddos-attackers` (10 min)
+4. Back in `forward`: new connections **from** `ddos-attackers` **to** `ddos-targets` are **dropped** for 10 minutes. Part B's tarpit also slows these sources if they attack the router itself.
+
+**SYN-flood protection (rules 6–8):**
+
+A **SYN flood** sends huge numbers of TCP `SYN` packets (connection requests) and never finishes the handshake. This fills the **connection-tracking table** and the target's memory.
+
+1. New TCP `SYN` packets **jump** to `SYN-Protect`.
+2. `limit=400,5` → accept up to **400 SYN per second**, burst **5**.
+3. Anything above that rate → **drop**.
+
+**Custom chain** (`detect-ddos`, `SYN-Protect`) = a user-made sub-list of rules, like a **function**. `jump` calls it, `return` (or reaching the end of it) goes back.
+
+![](screenshots/09-firewall-04-part-c-forward-ddos-syn.png)
+
+#### 9.6 Full rule order (input chain)
+
+```
+ 1  accept  established / related / untracked
+ 2  drop    invalid
+ 3  accept  BGP TCP 179 from 10.10.10.1
+ 4  accept  BGP TCP 179 from 10.10.20.1
+ 5  accept  ICMP
+ 6  drop    port scanners
+ 7  drop    UDP 53 on ether1
+ 8  drop    mgmt ports from !Remote_Management
+ 9  drop    mgmt ports from blacklist (except 192.0.2.10)
+10–20       brute-force staging (stage10 → stage1)
+21–27       port-scan detection
+28  tarpit  ddos-attackers
+29  accept  allowed_to_router
+30  accept  in-interface LAN-Bridge
+31  drop    final drop
+```
+Input = **31** rules, forward + custom chains = **8** rules, total = **39**.
+
+#### 9.7 Verify
+
+```
+/ip firewall filter print count-only     # expect 39
+/ip firewall filter print where chain=input
+```
+Then open a **new** Winbox window and log in. If it works, turn **Safe Mode off** to make the changes permanent.
+
+---
 
 ### Step 10 — BGP
 
-**Why:** exchange routes with the upstream (see 2.2). Build order: **filters → template → connections**. A connection made before its filter cannot find it.
+#### 10.1 Key BGP terms
 
-**Filters:**
+| Term | Meaning |
+|---|---|
+| **BGP** | Border Gateway Protocol (BGP-4, RFC 4271). The routing protocol **between** networks on the internet. A **path-vector** protocol. |
+| **AS / ASN** | Autonomous System / its number. Our router = **AS 65010** (private range), upstream = **AS 64500** (documentation range). |
+| **eBGP** | BGP between **different** ASes. Our case. |
+| **iBGP** | BGP inside the **same** AS. Not used here. |
+| **Peer / neighbor** | The router on the other side of a BGP session. |
+| **TCP 179** | BGP runs over TCP port 179 (allowed in firewall rules 3–4). |
+| **Router ID** | A unique 32-bit ID for the BGP speaker, written like an IPv4 address. We use `203.0.113.1`. |
+| **Prefix / NLRI** | A network being advertised, for example `203.0.113.0/30`. NLRI = Network Layer Reachability Information. |
+| **Advertise / announce** | Tell the peer "this prefix is reachable through me". |
+| **Default route** | `0.0.0.0/0`, the route used when nothing more specific matches. |
+| **Local Preference** | BGP attribute used **inside your own router/AS** to choose the **exit** path. **Higher wins.** Default = 100. |
+| **Hold time** | How long to wait without a KEEPALIVE before declaring the peer dead. Default 180 s (3 min); keepalive is usually 1/3 of hold time. |
+| **Routing policy / filter** | Rules that decide which routes are **accepted (IN)** and **advertised (OUT)**. |
+| **Route leak** | Advertising prefixes you do not own or should not pass on. OUT filters prevent this. |
+
+**BGP session states (FSM):** `Idle → Connect → Active → OpenSent → OpenConfirm → Established`. Only **Established** (`E` flag in MikroTik) exchanges routes.
+
+#### 10.2 What we want BGP to do
+
+| Direction | Primary (ether1) | Secondary (ether2) |
+|---|---|---|
+| **IN** (accept from ISP) | only `0.0.0.0/0`, set **local-pref 200** | only `0.0.0.0/0`, keep **local-pref 100** |
+| **OUT** (advertise to ISP) | only `203.0.113.0/30` | only `203.0.113.0/30` |
+
+**Outbound traffic (LAN → internet):** both links give a default route. The router picks the **highest local-pref** → **Primary (200)**. If the Primary session goes down, its route is withdrawn and the **Secondary (100)** route becomes active. This is the **automatic failover**.
+
+**Inbound traffic (internet → our public IP):** we advertise `203.0.113.0/30` on **both** links, so the internet can reach us through either one. (Which link the ISP prefers for inbound is the ISP's choice; it can be influenced later with AS-path prepending or BGP communities.)
+
+#### 10.3 Build order: filters → template → connections
+
+A BGP connection references filter chains **by name**. Create the filters **first**, so the connection finds them as soon as it starts.
+
+#### 10.4 Routing filters
+
 ```
 /routing filter rule
 add chain=Rakibul_Lab_Primary_IN rule="if (dst == 0.0.0.0/0) { set bgp-local-pref 200; accept; }"
@@ -476,44 +838,111 @@ add chain=Rakibul_Lab_Secondary_IN rule="reject;"
 add chain=Rakibul_Lab_Secondary_OUT rule="if (dst == 203.0.113.0/30) { accept; }"
 add chain=Rakibul_Lab_Secondary_OUT rule="reject;"
 ```
-In each chain the `if ... accept` line must come **before** `reject;`, otherwise everything is rejected.
 
-**Template:**
+RouterOS v7 uses a small **scripting language** for routing filters (`if`, `set`, `accept`, `reject`). A **chain** is a named list of rules, checked from top to bottom; the first `accept` or `reject` ends the check.
+
+| Chain | Rule 1 | Rule 2 | Result |
+|---|---|---|---|
+| `Rakibul_Lab_Primary_IN` | if prefix is `0.0.0.0/0` → set **local-pref 200**, accept | reject | Only the default route is learned from Primary, with priority 200 |
+| `Rakibul_Lab_Primary_OUT` | if prefix is `203.0.113.0/30` → accept | reject | Only our public block is advertised on Primary |
+| `Rakibul_Lab_Secondary_IN` | if prefix is `0.0.0.0/0` → accept | reject | Only the default route from Secondary, default local-pref 100 |
+| `Rakibul_Lab_Secondary_OUT` | if prefix is `203.0.113.0/30` → accept | reject | Only our public block is advertised on Secondary |
+
+**Why the final `reject;`?**
+It is an **explicit deny**. If the ISP accidentally sends a **full routing table** (~1 million IPv4 routes) or wrong routes, the small hEX router would run out of memory. The IN filter keeps only one route. On OUT, it prevents a **route leak**.
+
+**Why order matters:** if `reject;` was first, every route would be rejected before the `if` rule is ever checked.
+
+![](screenshots/10-bgp-01-routing-filters.png)
+
+#### 10.5 BGP template
+
 ```
 /routing bgp template add name=rakibul_lab as=65010 router-id=203.0.113.1
 ```
-RouterOS 7.12.1 has no `/routing bgp instance` menu (it came in later 7.x versions), so AS and router ID go on the template and connections.
 
-**Connections:**
+A **template** stores **shared settings** for many connections (like a parent class). Connections that use `templates=rakibul_lab` inherit `as=65010` and `router-id=203.0.113.1`.
 
-| Field | Primary | Secondary |
-|---|---|---|
-| Name | `Rakibul_Lab_Primary_Peer` | `Rakibul_Lab_Secondary_Peer` |
-| Local address | 10.10.10.2 | 10.10.20.2 |
-| Remote address | 10.10.10.1/32 | 10.10.20.1/32 |
-| Remote AS | 64500 | 64500 |
-| Local role | ebgp | ebgp |
-| Input filter | `Rakibul_Lab_Primary_IN` | `Rakibul_Lab_Secondary_IN` |
-| Output filter chain | `Rakibul_Lab_Primary_OUT` | `Rakibul_Lab_Secondary_OUT` |
-| Output network | `Rakibul_Lab_BGP_Network` | `Rakibul_Lab_BGP_Network` |
-| Hold time | default | 3m |
-| Routing table | main | main |
+The `default` template you see in the list is created by RouterOS itself. It is not used by our connections.
 
-The connection uses the **P2P IP**, not the port name. If a link later needs a VLAN interface, the BGP config does not change.
+> **Version note:** RouterOS **7.12.1** has no `/routing bgp instance` menu (it was added in later 7.x releases). On this version, AS and router ID are set on the **template** and on each **connection**.
 
-| | |
+![](screenshots/10-bgp-02-template.png)
+
+#### 10.6 BGP connections
+
+```
+/routing bgp connection
+add name=Rakibul_Lab_Primary_Peer templates=rakibul_lab as=65010 router-id=203.0.113.1 local.address=10.10.10.2 local.role=ebgp remote.address=10.10.10.1/32 remote.as=64500 routing-table=main input.filter=Rakibul_Lab_Primary_IN output.filter-chain=Rakibul_Lab_Primary_OUT output.network=Rakibul_Lab_BGP_Network
+add name=Rakibul_Lab_Secondary_Peer templates=rakibul_lab as=65010 router-id=203.0.113.1 local.address=10.10.20.2 local.role=ebgp remote.address=10.10.20.1/32 remote.as=64500 hold-time=3m routing-table=main input.filter=Rakibul_Lab_Secondary_IN output.filter-chain=Rakibul_Lab_Secondary_OUT output.network=Rakibul_Lab_BGP_Network
+```
+
+**Each parameter explained:**
+
+| Parameter | Primary | Secondary | Meaning |
+|---|---|---|---|
+| `name` | `Rakibul_Lab_Primary_Peer` | `Rakibul_Lab_Secondary_Peer` | Friendly name |
+| `templates` | `rakibul_lab` | `rakibul_lab` | Inherit AS and router ID |
+| `as` | 65010 | 65010 | **Our** ASN |
+| `router-id` | 203.0.113.1 | 203.0.113.1 | Our BGP identifier |
+| `local.address` | 10.10.10.2 | 10.10.20.2 | **Source IP** of the BGP TCP session (our side of the /30) |
+| `local.role` | ebgp | ebgp | Session type = external BGP |
+| `remote.address` | 10.10.10.1/32 | 10.10.20.1/32 | Peer IP (the ISP side of the /30) |
+| `remote.as` | 64500 | 64500 | Peer's ASN. Must match what the peer sends in its OPEN message, or the session fails. |
+| `hold-time` | default (3m) | 3m | Peer declared dead after this time without keepalives |
+| `routing-table` | main | main | Install learned routes in the **main** routing table |
+| `input.filter` | `…_Primary_IN` | `…_Secondary_IN` | Filter for **received** routes |
+| `output.filter-chain` | `…_Primary_OUT` | `…_Secondary_OUT` | Filter for **advertised** routes |
+| `output.network` | `Rakibul_Lab_BGP_Network` | `Rakibul_Lab_BGP_Network` | **Address list** of prefixes to **originate** (advertise as our own) |
+
+**Why bind to the P2P IP and not the interface?**
+BGP uses `local.address` and `remote.address`. If the transport later changes (for example the NTTN asks for a **tagged VLAN**), only the IP moves to the new VLAN interface. The BGP config **does not change**.
+
+**Why `output.network` and not `redistribute connected`?**
+`output.network` advertises **only** what is in the address list. `redistribute connected` would also advertise the LAN and the P2P subnets, which must **not** leave the router.
+
+**Why is the prefix active even with no LAN devices?**
+`203.0.113.0/30` sits on the `Loopback` bridge (Step 3/4), which is always running. BGP only advertises prefixes that exist as **active routes** in the routing table, so this keeps the advertisement stable.
+
+**Primary connection (GUI):**
+
+| Tab | Screenshot |
 |---|---|
-| Routing filters (CLI) | ![](screenshots/10-bgp-01-routing-filters.png) |
-| Template `rakibul_lab` | ![](screenshots/10-bgp-02-template.png) |
-| Primary — General | ![](screenshots/10-bgp-03-primary-general.png) |
-| Primary — Extra (routing table main) | ![](screenshots/10-bgp-04-primary-extra.png) |
-| Primary — Filter + Output Network | ![](screenshots/10-bgp-05-primary-filter.png) |
-| Secondary — General | ![](screenshots/10-bgp-06-secondary-general.png) |
-| ❌ Hold Time opened but left empty (error, OK disabled) | ![](screenshots/10-bgp-07-secondary-holdtime-error.png) |
-| ❌ Output Network missing | ![](screenshots/10-bgp-08-secondary-filter-missing-network.png) |
-| ✅ Hold time 3m, routing table main | ![](screenshots/10-bgp-09-secondary-extra-fixed.png) |
-| ✅ Output Network added | ![](screenshots/10-bgp-10-secondary-filter-fixed.png) |
-| Both connections | ![](screenshots/10-bgp-11-connection-list.png) |
+| General: AS, router ID, remote address/AS, local address, role | ![](screenshots/10-bgp-03-primary-general.png) |
+| Extra: routing table `main` | ![](screenshots/10-bgp-04-primary-extra.png) |
+| Filter: input filter, output filter, **output network** | ![](screenshots/10-bgp-05-primary-filter.png) |
+
+**Secondary connection (GUI), including mistakes:**
+
+| Step | Screenshot |
+|---|---|
+| General tab | ![](screenshots/10-bgp-06-secondary-general.png) |
+| ❌ **Hold Time** field opened but left **empty** → red error, OK button disabled | ![](screenshots/10-bgp-07-secondary-holdtime-error.png) |
+| ❌ **Output Network missing** → Secondary would not advertise our prefix | ![](screenshots/10-bgp-08-secondary-filter-missing-network.png) |
+| ✅ Hold Time `00:03:00`, routing table `main` | ![](screenshots/10-bgp-09-secondary-extra-fixed.png) |
+| ✅ Output Network `Rakibul_Lab_BGP_Network` added | ![](screenshots/10-bgp-10-secondary-filter-fixed.png) |
+
+**Both connections:**
+
+![](screenshots/10-bgp-11-connection-list.png)
+
+#### 10.7 Verify
+
+```
+/routing filter rule print           # 8 rules
+/routing bgp template print          # rakibul_lab, AS 65010
+/routing bgp connection print        # 2 connections
+/routing bgp session print           # empty in this lab (no peer)
+```
+
+**With a live peer you would also check:**
+
+```
+/routing bgp session print                       # both sessions show E (Established)
+/routing bgp advertisements print                # 203.0.113.0/30 sent to both peers
+/ip route print where dst-address=0.0.0.0/0      # active route via 10.10.10.1 (local-pref 200)
+```
+**Failover test:** disable or unplug `ether1`. After the session drops (immediately on link-down, or after the hold time if the link stays up), the default route should switch to `10.10.20.1`.
 
 ---
 
